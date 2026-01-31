@@ -1,8 +1,8 @@
 import sys
 import numpy as np
-
+from chemlab.util.unit import unit_type,complex_unit_type
 Hartree_to_kcal = 627.51
-atom_charge_dict = {
+ELEMENT_DICT = {
     "H": 1, "He": 2, "Li": 3, "Be": 4, "B": 5, "C": 6, "N": 7, "O": 8, "F": 9, "Ne": 10, "Na": 11, "Mg": 12,
     "Al": 13, "Si": 14, "P": 15, "S": 16, "Cl": 17, "Ar": 18, "K": 19, "Ca": 20, "Sc": 21, "Ti": 22, "V": 23,
     "Cr": 24, "Mn": 25, "Fe": 26, "Co": 27, "Ni": 28, "Cu": 29, "Zn": 30, "Ga": 31, "Ge": 32, "As": 33,
@@ -11,164 +11,7 @@ atom_charge_dict = {
 }
 SPIN_REF = {1: "singlet", 2: "doublet", 3: "triplet", 4: "quartlet", 5: "quintet", 6: "sextuplet"}
 
-
-class unit_type:
-    category = None
-
-    def __init__(self, value, unit):
-        self.value = np.array(value, dtype=float)
-        self.unit = unit
-        self.DICT = {}
-        self.modify_value = False
-
-    def convert_to(self, target):
-        factor = self.DICT[target] / self.DICT[self.unit]
-        value = self.value * factor
-        if self.modify_value:
-            self.value = value
-            self.unit = target
-        return value
-
-
-class ENERGY(unit_type):
-    category = "energy"
-
-    def __init__(self, value, unit="hartree"):
-        super().__init__(value, unit)
-        self.DICT = {"hartree": 1, "kcal/mol": 627.51, "kcal": 627.51, "ev": 27.2113863, "kj": 2625.5}
-
-
-class DISTANCE(unit_type):
-    category = "distance"
-
-    def __init__(self, value, unit="ang"):
-        super().__init__(value, unit)
-        self.DICT = {"ang": 1, "bohr": 1 / 0.529177, "nm": 10}
-
-
-from itertools import product
-
-
-class MASS(unit_type):
-    category = "mass"
-
-    def __init__(self, value, unit="amu"):
-        super().__init__(value, unit)
-        self.DICT = {
-            "amu": 1,
-            "g": 1.66054e-24,
-            "kg": 1.66054e-27
-        }
-
-
-class TIME(unit_type):
-    category = "time"
-
-    def __init__(self, value, unit="fs"):
-        super().__init__(value, unit)
-        self.DICT = {
-            "fs": 1,
-            "ps": 1e-3,
-            "ns": 1e-6,
-            "s": 1e-15
-        }
-
-
-class complex_unit_type:
-    def __init__(self, value, units: dict):
-        """
-        value:  scalar or numpy array
-        units: dict, e.g. {"energy": ("hartree", 1), "distance": ("bohr", -1)}
-        """
-        self.value = np.array(value, dtype=float)
-        self.units = units
-        self.modify_value = False
-
-    def convert_to(self, target_units: dict):
-        factor = 1.0
-        for category, (unit, power) in self.units.items():
-            base = UNIT_REGISTRY[category](1.0, unit)
-            target_unit = target_units[category][0]
-            factor *= (base.convert_to(target_unit)) ** power
-        value = self.value * factor
-        if self.modify_value:
-            self.value = value
-            self.units = target_units
-        return value
-
-    def generate_all_conversions(self):
-
-        unit_lists = []
-        categories = []
-        for category, (unit, power) in self.units.items():
-            categories.append(category)
-            unit_lists.append(list(UNIT_REGISTRY[category](1, unit).DICT.keys()))
-
-        results = {}
-        for combo in product(*unit_lists):
-            target_units = {cat: (u, self.units[cat][1]) for cat, u in zip(categories, combo)}
-            key = " * ".join([f"{u}^{p}" if p != 1 else u
-                              for (_, (u, p)) in target_units.items()])
-            results[key] = self.convert_to(target_units)
-        return results
-
-
-class CHARGE(unit_type):
-    category = "charge"
-
-    def __init__(self, value, unit="e"):
-        super().__init__(value, unit)
-        self.DICT = {
-            "e": 1.0,  # 1 e = 1 e
-            "C": 1.0 / 1.602176634e-19,  # 1 C = 6.2415e18 e
-        }
-
-
-# --- 偶极矩单位 ---
-class DIPOLE(complex_unit_type):
-    category = "dipole"
-
-    def __init__(self, value, charge_unit="e", distance_unit="bohr"):
-        super().__init__(np.array(value, dtype=float), {
-            "charge": (charge_unit, 1),
-            "distance": (distance_unit, 1)
-        })
-        # 1 Debye = 0.393430307 e·Å = 0.20819434 e·bohr
-        self.DICT = {
-            "Debye": 1.0,  # 作为基准
-            "e*bohr": 1.0 / 0.20819434,
-            "e*ang": 1.0 / 0.393430307,
-            "C*m": 1.0 / 3.33564e-30,
-        }
-
-
-class FORCE(complex_unit_type):
-    def __init__(self, value, energy_unit="hartree", distance_unit="bohr"):
-        super().__init__(-np.array(value, dtype=float), {  # 注意加负号
-            "energy": (energy_unit, 1),
-            "distance": (distance_unit, -1)
-        })
-
-
-class GRADIENT(complex_unit_type):
-    def __init__(self, value, energy_unit="hartree", distance_unit="bohr"):
-        super().__init__(np.array(value, dtype=float), {
-            "energy": (energy_unit, 1),
-            "distance": (distance_unit, -1)
-        })
-
-
-UNIT_REGISTRY = {
-    "energy": ENERGY,
-    "distance": DISTANCE,
-    "mass": MASS,
-    "time": TIME,
-    "charge": CHARGE,
-    "dipole": DIPOLE,
-    "force": FORCE,
-    "gradient": GRADIENT,
-}
-
+NUM2ELEMENT = {v: k for k, v in ELEMENT_DICT.items()}
 
 class qchem_file(object):  # standard qchem inp file class
     def __init__(self):
@@ -177,6 +20,7 @@ class qchem_file(object):  # standard qchem inp file class
         self.pcm = pcm()
         self.opt = opt()
         self.opt2 = opt2()
+        self.external_charges = external_charges()
         self.remain_texts = ""
 
     @property
@@ -195,6 +39,8 @@ class qchem_file(object):  # standard qchem inp file class
             sections.append(self.opt.output)
         if self.opt2.check:
             sections.append(self.opt2.output)
+        if self.external_charges.check:
+            sections.append(self.external_charges.output)
         return "".join(sections)
 
     def show_molecule(self):
@@ -492,7 +338,7 @@ class molecule(qchem_inp_block):
 
     def transform_atom_type_into_charge(self):
         for i in range(len(self.carti)):
-            self.carti[i][0] = atom_charge_dict[self.carti[i][0]]
+            self.carti[i][0] = ELEMENT_DICT[self.carti[i][0]]
 
     def calc_angle(self, atom_i, atom_j, atom_k):
         """
@@ -577,6 +423,23 @@ class rem(qchem_inp_block):
         out += "$end\n\n"
         return out
 
+class external_charges(qchem_inp_block):
+    def __init__(self):
+        super().__init__()
+        self.name = "external_charges"
+        self.mm_pos = []
+        self.mm_charge = []
+    def return_output_format(self):
+        mm_pos = self.mm_pos.copy()
+        mm_charge = self.mm_charge.copy()
+        out = "\n$external_charges\n"
+        for i in range(len(mm_pos)):
+            out +="".join(["%21.16f" % mm_pos[i, 0],
+                             "%21.16f" % mm_pos[i, 1],
+                             "%21.16f" % mm_pos[i, 2],
+                             "%21.16f" % mm_charge[i], "\n"])
+        out += "$end\n\n"
+        return out
 
 class pcm(qchem_inp_block):
     def __init__(self):
