@@ -2,6 +2,8 @@ import os
 from chemlab.util.file_system import qchem_file, qchem_out_force, molecule, SPIN_REF, Hartree_to_kcal
 import numpy as np
 
+BOHR_PER_ANGSTROM = 1.8897261254578281
+
 class mecp(object):
     def __init__(self): #usually spin_1 < spin_2
         self.energy_gap_list = []
@@ -281,6 +283,328 @@ class mecp(object):
         fig3.tight_layout()
         display(fig3)
         plt.close(fig3)
+
+
+class constrained_mecp(mecp):
+    """Optimize a low-energy, small-gap point at a fixed bond distance.
+
+    Q-Chem gradients are read in Hartree/Bohr, while molecular coordinates in
+    this package are stored in Angstrom. This optimizer converts gradients to
+    Hartree/Angstrom and performs all geometry optimization in Angstrom.
+
+    The finite-penalty objective is
+
+        (E1 + E2) / 2 + alpha * (E1 - E2)**2
+
+    subject to an exact distance constraint. A finite alpha allows a nonzero
+    optimized gap when closing it further would raise the state energies.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.gap_penalty_alpha = 21.0  # Hartree^-1; gradient prefactor is 42
+        self.constraint_atom_i = None
+        self.constraint_atom_j = None
+        self.target_distance = None
+        self.constraint_tolerance = None
+
+        self.optimization_gradient = None
+        self.objective_value = None
+        self.energy_gap = None
+        self.average_energy = None
+        self.gap_penalty = None
+        self.energy_gradient = None
+        self.gap_gradient = None
+
+        self.accepted_structure = None
+        self.accepted_gradient = None
+        self.accepted_objective = None
+        self.accepted_energy_1 = None
+        self.accepted_energy_2 = None
+        self.accepted_energy_1_list = []
+        self.accepted_energy_2_list = []
+        self.last_accepted_step = None
+
+        self.trust_radius = None
+        self.min_trust_radius = 1.0e-5
+        # Parsed Q-Chem energies are typically printed to about 1e-8 Hartree.
+        self.objective_acceptance_tolerance = 1.0e-8
+        self.max_inverse_hessian_condition = 1.0e8
+        self.rejected_steps = 0
+        self.last_trial_accepted = None
+
+    def set_distance_constraint(self, atom_i, atom_j, target_distance):
+        if atom_i == atom_j:
+            raise ValueError("Distance constraint requires two different atoms")
+        if target_distance <= 0:
+            raise ValueError("Target distance must be positive")
+        self.constraint_atom_i = int(atom_i)
+        self.constraint_atom_j = int(atom_j)
+        self.target_distance = float(target_distance)
+
+    def _require_constraint(self):
+        if None in (
+            self.constraint_atom_i,
+            self.constraint_atom_j,
+            self.target_distance,
+        ):
+            raise RuntimeError("Distance constraint has not been configured")
+
+    def _constraint_gradient(self, structure):
+        self._require_constraint()
+        atom_i = self.constraint_atom_i
+        atom_j = self.constraint_atom_j
+        if (
+            atom_i < 0
+            or atom_j < 0
+            or atom_i >= len(structure)
+            or atom_j >= len(structure)
+        ):
+            raise IndexError("Distance-constraint atom index is out of range")
+
+        vector = structure[atom_i] - structure[atom_j]
+        distance = np.linalg.norm(vector)
+        if distance < 1.0e-12:
+            raise ValueError("Cannot constrain two atoms at the same position")
+
+        direction = vector / distance
+        gradient = np.zeros_like(structure, dtype=float)
+        gradient[atom_i] = direction
+        gradient[atom_j] = -direction
+        return gradient, distance
+
+    def project_to_constraint_tangent(self, vector, structure=None):
+        if structure is None:
+            structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
+        constraint_gradient, _ = self._constraint_gradient(structure)
+        denominator = np.sum(constraint_gradient * constraint_gradient)
+        component = np.sum(constraint_gradient * vector) / denominator
+        return vector - component * constraint_gradient
+
+    def enforce_distance_constraint(self, structure):
+        structure = np.array(structure, dtype=float, copy=True)
+        constraint_gradient, distance = self._constraint_gradient(structure)
+        direction = constraint_gradient[self.constraint_atom_i]
+        correction = 0.5 * (self.target_distance - distance) * direction
+        structure[self.constraint_atom_i] += correction
+        structure[self.constraint_atom_j] -= correction
+        return structure
+
+    def _set_structure(self, structure):
+        self.state_1.inp.molecule.replace_new_xyz(structure)
+        self.state_2.inp.molecule.replace_new_xyz(structure)
+
+    def restore_accepted_structure(self):
+        """Restore the last evaluated geometry whose objective was accepted."""
+        if self.accepted_structure is None:
+            raise RuntimeError("No accepted constrained-MECP structure is available")
+        self._set_structure(self.accepted_structure)
+
+    def read_init_structure(self):
+        super().read_init_structure()
+        structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
+        self._set_structure(self.enforce_distance_constraint(structure))
+
+    def calc_new_gradient(self):
+        energy_1 = self.state_1.out.ene
+        energy_2 = self.state_2.out.ene
+        if energy_1 is None or energy_2 is None:
+            raise ValueError(
+                "Both state energies are required for constrained-MECP optimization"
+            )
+        if self.state_1.out.force is None or self.state_2.out.force is None:
+            raise ValueError(
+                "Both state gradients are required for constrained-MECP optimization"
+            )
+
+        gradient_1 = (
+            np.asarray(self.state_1.out.force, dtype=float) * BOHR_PER_ANGSTROM
+        )
+        gradient_2 = (
+            np.asarray(self.state_2.out.force, dtype=float) * BOHR_PER_ANGSTROM
+        )
+        if gradient_1.shape != gradient_2.shape:
+            raise ValueError("State gradients have different shapes")
+
+        self.energy_gap = energy_1 - energy_2
+        self.average_energy = 0.5 * (energy_1 + energy_2)
+        average_gradient = 0.5 * (gradient_1 + gradient_2)
+        delta_gradient = gradient_1 - gradient_2
+        raw_gap_gradient = (
+            2.0 * self.gap_penalty_alpha * self.energy_gap * delta_gradient
+        )
+        structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
+        self.energy_gradient = self.project_to_constraint_tangent(
+            average_gradient, structure
+        )
+        self.gap_gradient = self.project_to_constraint_tangent(
+            raw_gap_gradient, structure
+        )
+        self.optimization_gradient = self.energy_gradient + self.gap_gradient
+        self.gap_penalty = self.gap_penalty_alpha * self.energy_gap ** 2
+        self.objective_value = self.average_energy + self.gap_penalty
+
+        # Compatibility for existing diagnostics and plotting helpers.
+        self.parallel_gradient = self.energy_gradient
+        self.orthogonal_gradient = self.gap_gradient
+        return self.optimization_gradient
+
+    def _reset_inverse_hessian(self, size, scale=1.0):
+        self.inv_hess = np.eye(size) * scale
+
+    def _update_inverse_hessian(self, step, gradient_change):
+        step = step.ravel()
+        gradient_change = gradient_change.ravel()
+        curvature = float(np.dot(step, gradient_change))
+        if not np.isfinite(curvature) or curvature <= 1.0e-10:
+            self._reset_inverse_hessian(len(step))
+            return
+
+        identity = np.eye(len(step))
+        left = identity - np.outer(step, gradient_change) / curvature
+        right = identity - np.outer(gradient_change, step) / curvature
+        self.inv_hess = (
+            left @ self.inv_hess @ right
+            + np.outer(step, step) / curvature
+        )
+
+        condition = np.linalg.cond(self.inv_hess)
+        if (
+            not np.isfinite(condition)
+            or condition > self.max_inverse_hessian_condition
+        ):
+            denominator = max(
+                float(np.dot(gradient_change, gradient_change)), 1.0e-20
+            )
+            scale = max(curvature / denominator, 1.0e-8)
+            self._reset_inverse_hessian(len(step), scale=scale)
+
+    def process_current_evaluation(self):
+        """Accept or reject an evaluated trial geometry."""
+        if self.optimization_gradient is None or self.objective_value is None:
+            raise RuntimeError(
+                "calc_new_gradient() must run before evaluating a trial"
+            )
+
+        structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
+        gradient = np.array(self.optimization_gradient, copy=True)
+
+        if self.trust_radius is None:
+            self.trust_radius = float(self.max_stepsize)
+
+        if self.accepted_structure is None:
+            self._reset_inverse_hessian(gradient.size)
+            accepted_step = None
+        else:
+            tolerance = self.objective_acceptance_tolerance
+            if self.objective_value > self.accepted_objective + tolerance:
+                self.rejected_steps += 1
+                self.last_trial_accepted = False
+                self.trust_radius = max(
+                    self.min_trust_radius, 0.5 * self.trust_radius
+                )
+                print(
+                    "Rejected constrained-MECP trial: "
+                    f"objective={self.objective_value:.10f} Ha > "
+                    f"accepted={self.accepted_objective:.10f} Ha; "
+                    f"new trust radius={self.trust_radius:.5e} Angstrom"
+                )
+                self._set_structure(self.accepted_structure)
+                return False
+
+            accepted_step = structure - self.accepted_structure
+            gradient_change = gradient - self.accepted_gradient
+            self._update_inverse_hessian(accepted_step, gradient_change)
+
+            step_norm = np.linalg.norm(accepted_step)
+            if step_norm >= 0.8 * self.trust_radius:
+                self.trust_radius = min(
+                    float(self.max_stepsize), 1.2 * self.trust_radius
+                )
+
+        self.accepted_structure = np.array(structure, copy=True)
+        self.accepted_gradient = gradient
+        self.accepted_objective = float(self.objective_value)
+        self.accepted_energy_1 = float(self.state_1.out.ene)
+        self.accepted_energy_2 = float(self.state_2.out.ene)
+        self.accepted_energy_1_list.append(self.accepted_energy_1)
+        self.accepted_energy_2_list.append(self.accepted_energy_2)
+        self.last_accepted_step = accepted_step
+        self.last_trial_accepted = True
+        return True
+
+    def update_structure(self):
+        """Propose the next exactly constrained trial geometry."""
+        if self.accepted_structure is None or self.accepted_gradient is None:
+            raise RuntimeError("No accepted constrained-MECP evaluation is available")
+
+        gradient = self.accepted_gradient.ravel()
+        if self.inv_hess is None:
+            self._reset_inverse_hessian(len(gradient))
+
+        step = (-self.inv_hess @ gradient).reshape(
+            self.accepted_structure.shape
+        )
+        step = self.project_to_constraint_tangent(
+            step, self.accepted_structure
+        )
+
+        # Fall back to projected steepest descent if BFGS loses descent.
+        if np.sum(self.accepted_gradient * step) >= 0:
+            step = -self.accepted_gradient
+
+        step_norm = np.linalg.norm(step)
+        if step_norm > self.trust_radius:
+            step *= self.trust_radius / step_norm
+
+        candidate = self.enforce_distance_constraint(
+            self.accepted_structure + step
+        )
+        self._set_structure(candidate)
+        return candidate - self.accepted_structure
+
+    def check_convergence(self):
+        if self.accepted_structure is None or self.accepted_gradient is None:
+            return False
+
+        _, distance = self._constraint_gradient(self.accepted_structure)
+        constraint_error = abs(distance - self.target_distance)
+        gradient_max = float(np.max(np.abs(self.accepted_gradient)))
+        if self.last_accepted_step is None:
+            displacement_max = np.inf
+        else:
+            displacement_max = float(
+                np.max(np.linalg.norm(self.last_accepted_step, axis=1))
+            )
+
+        constraint_tolerance = (
+            self.constraint_tolerance
+            if self.constraint_tolerance is not None
+            else self.disp_tol
+        )
+        converged = (
+            gradient_max < self.grad_tol
+            and displacement_max < self.disp_tol
+            and constraint_error < constraint_tolerance
+        )
+        print(
+            "Constrained-MECP convergence: "
+            f"average energy={0.5 * (self.accepted_energy_1 + self.accepted_energy_2):.10f} Ha; "
+            f"gap={abs(self.accepted_energy_1 - self.accepted_energy_2):.5e} Ha; "
+            f"gap penalty={self.gap_penalty_alpha * (self.accepted_energy_1 - self.accepted_energy_2) ** 2:.5e} Ha; "
+            f"projected gradient max={gradient_max:.5e} Ha/Angstrom "
+            f"(< {self.grad_tol:.5e}); "
+            f"displacement max={displacement_max:.5e} Angstrom "
+            f"(< {self.disp_tol:.5e}); "
+            f"constraint error={constraint_error:.5e} Angstrom "
+            f"(< {constraint_tolerance:.5e}); "
+            f"trust radius={self.trust_radius:.5e} Angstrom"
+        )
+        return converged
+
+
+# Backward-compatible name for callers introduced during the pure-gap repair.
+constrained_minimum_gap = constrained_mecp
 
 
 class mecp_soc(mecp):
