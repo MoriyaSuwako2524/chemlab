@@ -7,14 +7,9 @@ from chemlab.util.file_system import qchem_file
 import matplotlib.pyplot as plt
 
 QCHEM_ENV_SETUP = """
-module purge
-export QC=/scratch/moriya/software/soc
-export QCAUX=/scratch/zhengpei/q-chem/qcaux
-source $QC/bin/qchem.setup.sh
-export QCSCRATCH=/scratch/$USER/cache
-module load cmake3/3.24.3
-module load impi/2021.2.0
-module load intel/2021.2.0
+export QC=${QC:-/scratch/moriya/software/soc}
+export QCAUX=${QCAUX:-/home/chance/software/qcaux}
+source "$QC/bin/qchem.setup.sh"
 """
 
 
