@@ -82,11 +82,12 @@ def test_gap_gradient_converts_units_and_projects_constraint_direction():
     )
 
     assert np.isclose(np.sum(projected * constraint_gradient), 0.0)
-    expected_y = (1.0 + 42.0 * 0.01 * 2.0) * BOHR_PER_ANGSTROM
+    smooth_gap = np.sqrt(0.01**2 + optimizer.gap_smoothing**2)
+    expected_y = (1.0 + (0.01 / smooth_gap) * 2.0) * BOHR_PER_ANGSTROM
     assert np.isclose(projected[2, 1], expected_y)
     assert np.isclose(
         optimizer.objective_value,
-        -10.005 + 21.0 * 0.01**2,
+        -10.005 + smooth_gap,
     )
 
 
@@ -128,6 +129,26 @@ def test_proposed_step_remains_exactly_constrained():
     assert np.linalg.norm(structure - optimizer.accepted_structure) <= 0.05 + 1e-12
 
 
+def test_two_distance_constraints_are_exact_and_projected():
+    optimizer = make_optimizer()
+    optimizer.add_distance_constraint(0, 2, 1.0)
+    structure = optimizer.state_1.inp.molecule.return_xyz_list()
+    structure[1] += np.array([0.4, 0.2, -0.1])
+    structure[2] += np.array([-0.2, 0.5, 0.3])
+
+    constrained = optimizer.enforce_distance_constraint(structure)
+    gradients, distances = optimizer._constraint_gradients(constrained)
+    trial = np.arange(constrained.size, dtype=float).reshape(constrained.shape)
+    projected = optimizer.project_to_constraint_tangent(trial, constrained)
+
+    assert np.allclose(distances, [1.5, 1.0], atol=1.0e-12)
+    assert np.allclose(
+        gradients.reshape(2, -1) @ projected.ravel(),
+        np.zeros(2),
+        atol=1.0e-12,
+    )
+
+
 def test_convergence_does_not_require_zero_energy_gap():
     optimizer = make_optimizer()
     optimizer.accepted_structure = (
@@ -159,7 +180,7 @@ def test_common_state_gradient_lowers_average_energy():
     assert np.isclose(projected[2, 1], BOHR_PER_ANGSTROM)
 
 
-def test_synthetic_constrained_mecp_converges_to_energy_gap_compromise():
+def test_synthetic_constrained_mecp_converges_near_zero_gap():
     optimizer = make_optimizer()
     optimizer.state_1.inp.molecule.coordinates[2, 1] = 0.2
     optimizer.state_2.inp.molecule.coordinates[2, 1] = 0.2
@@ -192,7 +213,5 @@ def test_synthetic_constrained_mecp_converges_to_energy_gap_compromise():
 
     structure = optimizer.accepted_structure
     assert converged
-    expected_coordinate = 1.0 / (1.0 + 2.0 * optimizer.gap_penalty_alpha)
-    assert np.isclose(structure[2, 1], expected_coordinate, atol=1.0e-6)
-    assert abs(structure[2, 1]) > 1.0e-3
+    assert abs(structure[2, 1]) < 5.0e-4
     assert np.isclose(np.linalg.norm(structure[0] - structure[1]), 1.5)

@@ -292,17 +292,20 @@ class constrained_mecp(mecp):
     this package are stored in Angstrom. This optimizer converts gradients to
     Hartree/Angstrom and performs all geometry optimization in Angstrom.
 
-    The finite-penalty objective is
+    The dimensionally consistent, equal-weight objective is
 
-        (E1 + E2) / 2 + alpha * (E1 - E2)**2
+        (E1 + E2) / 2 + sqrt((E1 - E2)**2 + epsilon**2)
 
-    subject to an exact distance constraint. A finite alpha allows a nonzero
-    optimized gap when closing it further would raise the state energies.
+    subject to one or more exact distance constraints. The smooth absolute
+    gap avoids the arbitrary, dimensionful coefficient used by the old
+    squared-gap objective while retaining a well-defined gradient at zero.
     """
 
     def __init__(self):
         super().__init__()
-        self.gap_penalty_alpha = 21.0  # Hartree^-1; gradient prefactor is 42
+        self.gap_smoothing = 1.0e-6  # Hartree
+        self.distance_constraints = []
+        # Legacy first-constraint attributes retained for existing callers.
         self.constraint_atom_i = None
         self.constraint_atom_j = None
         self.target_distance = None
@@ -333,61 +336,96 @@ class constrained_mecp(mecp):
         self.rejected_steps = 0
         self.last_trial_accepted = None
 
-    def set_distance_constraint(self, atom_i, atom_j, target_distance):
+    @staticmethod
+    def _validate_distance_constraint(atom_i, atom_j, target_distance):
         if atom_i == atom_j:
             raise ValueError("Distance constraint requires two different atoms")
         if target_distance <= 0:
             raise ValueError("Target distance must be positive")
-        self.constraint_atom_i = int(atom_i)
-        self.constraint_atom_j = int(atom_j)
-        self.target_distance = float(target_distance)
+        return int(atom_i), int(atom_j), float(target_distance)
 
-    def _require_constraint(self):
-        if None in (
+    def set_distance_constraint(self, atom_i, atom_j, target_distance):
+        constraint = self._validate_distance_constraint(
+            atom_i, atom_j, target_distance
+        )
+        self.distance_constraints = [constraint]
+        (
             self.constraint_atom_i,
             self.constraint_atom_j,
             self.target_distance,
-        ):
+        ) = constraint
+
+    def add_distance_constraint(self, atom_i, atom_j, target_distance):
+        constraint = self._validate_distance_constraint(
+            atom_i, atom_j, target_distance
+        )
+        if not self.distance_constraints:
+            self.set_distance_constraint(*constraint)
+            return
+        self.distance_constraints.append(constraint)
+
+    def _require_constraint(self):
+        if not self.distance_constraints:
             raise RuntimeError("Distance constraint has not been configured")
 
-    def _constraint_gradient(self, structure):
+    def _constraint_gradients(self, structure):
         self._require_constraint()
-        atom_i = self.constraint_atom_i
-        atom_j = self.constraint_atom_j
-        if (
-            atom_i < 0
-            or atom_j < 0
-            or atom_i >= len(structure)
-            or atom_j >= len(structure)
-        ):
-            raise IndexError("Distance-constraint atom index is out of range")
+        gradients = []
+        distances = []
+        for atom_i, atom_j, _ in self.distance_constraints:
+            if (
+                atom_i < 0
+                or atom_j < 0
+                or atom_i >= len(structure)
+                or atom_j >= len(structure)
+            ):
+                raise IndexError("Distance-constraint atom index is out of range")
 
-        vector = structure[atom_i] - structure[atom_j]
-        distance = np.linalg.norm(vector)
-        if distance < 1.0e-12:
-            raise ValueError("Cannot constrain two atoms at the same position")
+            vector = structure[atom_i] - structure[atom_j]
+            distance = np.linalg.norm(vector)
+            if distance < 1.0e-12:
+                raise ValueError("Cannot constrain two atoms at the same position")
 
-        direction = vector / distance
-        gradient = np.zeros_like(structure, dtype=float)
-        gradient[atom_i] = direction
-        gradient[atom_j] = -direction
-        return gradient, distance
+            direction = vector / distance
+            gradient = np.zeros_like(structure, dtype=float)
+            gradient[atom_i] = direction
+            gradient[atom_j] = -direction
+            gradients.append(gradient)
+            distances.append(distance)
+        return np.asarray(gradients), np.asarray(distances)
+
+    def _constraint_gradient(self, structure):
+        """Return the first constraint for backward compatibility."""
+        gradients, distances = self._constraint_gradients(structure)
+        return gradients[0], distances[0]
 
     def project_to_constraint_tangent(self, vector, structure=None):
         if structure is None:
             structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
-        constraint_gradient, _ = self._constraint_gradient(structure)
-        denominator = np.sum(constraint_gradient * constraint_gradient)
-        component = np.sum(constraint_gradient * vector) / denominator
-        return vector - component * constraint_gradient
+        gradients, _ = self._constraint_gradients(structure)
+        jacobian = gradients.reshape(len(gradients), -1)
+        vector_flat = np.asarray(vector, dtype=float).ravel()
+        gram = jacobian @ jacobian.T
+        multipliers = np.linalg.pinv(gram) @ (jacobian @ vector_flat)
+        projected = vector_flat - jacobian.T @ multipliers
+        return projected.reshape(np.asarray(vector).shape)
 
     def enforce_distance_constraint(self, structure):
         structure = np.array(structure, dtype=float, copy=True)
-        constraint_gradient, distance = self._constraint_gradient(structure)
-        direction = constraint_gradient[self.constraint_atom_i]
-        correction = 0.5 * (self.target_distance - distance) * direction
-        structure[self.constraint_atom_i] += correction
-        structure[self.constraint_atom_j] -= correction
+        targets = np.asarray(
+            [constraint[2] for constraint in self.distance_constraints]
+        )
+        for _ in range(25):
+            gradients, distances = self._constraint_gradients(structure)
+            residual = distances - targets
+            if np.max(np.abs(residual)) < 1.0e-12:
+                break
+            jacobian = gradients.reshape(len(gradients), -1)
+            gram = jacobian @ jacobian.T
+            correction = -jacobian.T @ (np.linalg.pinv(gram) @ residual)
+            structure += correction.reshape(structure.shape)
+        else:
+            raise RuntimeError("Distance-constraint retraction did not converge")
         return structure
 
     def _set_structure(self, structure):
@@ -430,9 +468,11 @@ class constrained_mecp(mecp):
         self.average_energy = 0.5 * (energy_1 + energy_2)
         average_gradient = 0.5 * (gradient_1 + gradient_2)
         delta_gradient = gradient_1 - gradient_2
-        raw_gap_gradient = (
-            2.0 * self.gap_penalty_alpha * self.energy_gap * delta_gradient
+        self.gap_penalty = np.sqrt(
+            self.energy_gap**2 + self.gap_smoothing**2
         )
+        gap_derivative = self.energy_gap / self.gap_penalty
+        raw_gap_gradient = gap_derivative * delta_gradient
         structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
         self.energy_gradient = self.project_to_constraint_tangent(
             average_gradient, structure
@@ -441,7 +481,6 @@ class constrained_mecp(mecp):
             raw_gap_gradient, structure
         )
         self.optimization_gradient = self.energy_gradient + self.gap_gradient
-        self.gap_penalty = self.gap_penalty_alpha * self.energy_gap ** 2
         self.objective_value = self.average_energy + self.gap_penalty
 
         # Compatibility for existing diagnostics and plotting helpers.
@@ -567,8 +606,11 @@ class constrained_mecp(mecp):
         if self.accepted_structure is None or self.accepted_gradient is None:
             return False
 
-        _, distance = self._constraint_gradient(self.accepted_structure)
-        constraint_error = abs(distance - self.target_distance)
+        _, distances = self._constraint_gradients(self.accepted_structure)
+        targets = np.asarray(
+            [constraint[2] for constraint in self.distance_constraints]
+        )
+        constraint_error = float(np.max(np.abs(distances - targets)))
         gradient_max = float(np.max(np.abs(self.accepted_gradient)))
         if self.last_accepted_step is None:
             displacement_max = np.inf
@@ -591,7 +633,7 @@ class constrained_mecp(mecp):
             "Constrained-MECP convergence: "
             f"average energy={0.5 * (self.accepted_energy_1 + self.accepted_energy_2):.10f} Ha; "
             f"gap={abs(self.accepted_energy_1 - self.accepted_energy_2):.5e} Ha; "
-            f"gap penalty={self.gap_penalty_alpha * (self.accepted_energy_1 - self.accepted_energy_2) ** 2:.5e} Ha; "
+            f"smooth gap term={np.sqrt((self.accepted_energy_1 - self.accepted_energy_2) ** 2 + self.gap_smoothing ** 2):.5e} Ha; "
             f"projected gradient max={gradient_max:.5e} Ha/Angstrom "
             f"(< {self.grad_tol:.5e}); "
             f"displacement max={displacement_max:.5e} Angstrom "

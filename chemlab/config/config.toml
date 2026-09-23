@@ -280,6 +280,9 @@ ref="./ref.in"
 out_path="./"
 atom1=1
 atom2=3
+atom3=0
+atom4=0
+dist_range2=[]
 dist_range=[]
 prefix="soc_scan"
 spin1=1
@@ -290,6 +293,7 @@ restrain_const=100.0
 max_opt_steps=100
 ncore=32
 method="soc"
+gradient="analytical"
 
 [build_soap]
 r_cut=6.0

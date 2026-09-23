@@ -83,6 +83,10 @@ class MECP1DScan(QchemBaseScript):
         atom1 = cfg.atom1
         atom2 = cfg.atom2
         dist_range = cfg.dist_range
+        atom3 = getattr(cfg, "atom3", 0)
+        atom4 = getattr(cfg, "atom4", 0)
+        dist_range2 = getattr(cfg, "dist_range2", [])
+        use_second_constraint = bool(atom3 and atom4 and dist_range2)
         prefix= cfg.prefix
         spin1=cfg.spin1
         spin2=cfg.spin2
@@ -93,13 +97,21 @@ class MECP1DScan(QchemBaseScript):
         ncore = cfg.ncore
         max_opt_steps=cfg.max_opt_steps
         os.makedirs(scan_dir, exist_ok=True)
+        if use_second_constraint and len(dist_range2) != len(dist_range):
+            raise ValueError("dist_range2 must have the same length as dist_range")
         energy1_list = []
         energy2_list = []
         dist_list = []
+        dist2_list = []
         soc_ene_list = []
         convergence_list = []
         for i, dist in enumerate(dist_range):
             print(f"\n Step {i}: Restrain bond {atom1}-{atom2} to {dist:.3f} Å")
+            if use_second_constraint:
+                print(
+                    f"         Restrain bond {atom3}-{atom4} "
+                    f"to {dist_range2[i]:.3f} Å"
+                )
 
             inp = qchem_file()
             inp.molecule.check = True
@@ -114,7 +126,6 @@ class MECP1DScan(QchemBaseScript):
             elif method == "mecp":
                 test_mecp = constrained_mecp()
                 test_mecp.different_type = cfg.gradient
-                test_mecp.gap_penalty_alpha = cfg.gap_penalty_alpha
                 scan_list = [test_mecp.state_1, test_mecp.state_2]
             else:
                 raise ValueError(f"Unsupported scan method: {method}")
@@ -130,6 +141,10 @@ class MECP1DScan(QchemBaseScript):
             test_mecp.converge_limit = converge_limit
             if method == "mecp":
                 test_mecp.set_distance_constraint(atom1 - 1, atom2 - 1, dist)
+                if use_second_constraint:
+                    test_mecp.add_distance_constraint(
+                        atom3 - 1, atom4 - 1, dist_range2[i]
+                    )
             test_mecp.read_init_structure()
             test_mecp.generate_new_inp()
 
@@ -227,12 +242,16 @@ class MECP1DScan(QchemBaseScript):
                 soc_ene_list.append(soc)
                 np.save(f"{scan_dir}/gap.npy", soc_ene_list)
             dist_list.append(dist)
+            if use_second_constraint:
+                dist2_list.append(dist_range2[i])
             plot_mecp_scan_progress(
                 dist_list, energy1_list, energy2_list, scan_dir
             )
             np.save(f"{scan_dir}/E1.npy", energy1_list)
             np.save(f"{scan_dir}/E2.npy", energy2_list)
             np.save(f"{scan_dir}/dist.npy", dist_list)
+            if use_second_constraint:
+                np.save(f"{scan_dir}/dist2.npy", dist2_list)
             np.save(
                 f"{scan_dir}/converged.npy",
                 np.asarray(convergence_list, dtype=bool),
