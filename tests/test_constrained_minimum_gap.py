@@ -83,11 +83,11 @@ def test_gap_gradient_converts_units_and_projects_constraint_direction():
 
     assert np.isclose(np.sum(projected * constraint_gradient), 0.0)
     smooth_gap = np.sqrt(0.01**2 + optimizer.gap_smoothing**2)
-    expected_y = (1.0 + (0.01 / smooth_gap) * 2.0) * BOHR_PER_ANGSTROM
+    expected_y = (1.0 + 0.5 * (0.01 / smooth_gap) * 2.0) * BOHR_PER_ANGSTROM
     assert np.isclose(projected[2, 1], expected_y)
     assert np.isclose(
         optimizer.objective_value,
-        -10.005 + smooth_gap,
+        -10.005 + 0.5 * smooth_gap,
     )
 
 
@@ -103,7 +103,7 @@ def test_uphill_trial_is_rejected_and_trust_radius_shrinks():
     accepted_structure = np.array(optimizer.accepted_structure, copy=True)
     optimizer.update_structure()
 
-    set_evaluation(optimizer, -10.0, -10.02, gradient_1, gradient_2)
+    set_evaluation(optimizer, -9.99, -10.01, gradient_1, gradient_2)
     optimizer.calc_new_gradient()
     assert not optimizer.process_current_evaluation()
 
@@ -180,7 +180,7 @@ def test_common_state_gradient_lowers_average_energy():
     assert np.isclose(projected[2, 1], BOHR_PER_ANGSTROM)
 
 
-def test_synthetic_constrained_mecp_converges_near_zero_gap():
+def test_synthetic_objective_does_not_force_zero_gap():
     optimizer = make_optimizer()
     optimizer.state_1.inp.molecule.coordinates[2, 1] = 0.2
     optimizer.state_2.inp.molecule.coordinates[2, 1] = 0.2
@@ -213,5 +213,5 @@ def test_synthetic_constrained_mecp_converges_near_zero_gap():
 
     structure = optimizer.accepted_structure
     assert converged
-    assert abs(structure[2, 1]) < 5.0e-4
+    assert np.isclose(structure[2, 1], 0.5, atol=1.0e-5)
     assert np.isclose(np.linalg.norm(structure[0] - structure[1]), 1.5)

@@ -292,13 +292,14 @@ class constrained_mecp(mecp):
     this package are stored in Angstrom. This optimizer converts gradients to
     Hartree/Angstrom and performs all geometry optimization in Angstrom.
 
-    The dimensionally consistent, equal-weight objective is
+    The dimensionally consistent smooth upper-envelope objective is
 
-        (E1 + E2) / 2 + sqrt((E1 - E2)**2 + epsilon**2)
+        (E1 + E2) / 2 + 0.5 * sqrt((E1 - E2)**2 + epsilon**2)
 
-    subject to one or more exact distance constraints. The smooth absolute
-    gap avoids the arbitrary, dimensionful coefficient used by the old
-    squared-gap objective while retaining a well-defined gradient at zero.
+    subject to one or more exact distance constraints. Away from the smoothing
+    region this is exactly max(E1, E2), so raising the lower-energy state never
+    reduces the objective. The factor 0.5 follows from the identity
+    max(E1, E2) = (E1 + E2) / 2 + abs(E1 - E2) / 2.
     """
 
     def __init__(self):
@@ -468,10 +469,11 @@ class constrained_mecp(mecp):
         self.average_energy = 0.5 * (energy_1 + energy_2)
         average_gradient = 0.5 * (gradient_1 + gradient_2)
         delta_gradient = gradient_1 - gradient_2
-        self.gap_penalty = np.sqrt(
+        smoothed_gap = np.sqrt(
             self.energy_gap**2 + self.gap_smoothing**2
         )
-        gap_derivative = self.energy_gap / self.gap_penalty
+        self.gap_penalty = 0.5 * smoothed_gap
+        gap_derivative = 0.5 * self.energy_gap / smoothed_gap
         raw_gap_gradient = gap_derivative * delta_gradient
         structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
         self.energy_gradient = self.project_to_constraint_tangent(
@@ -633,7 +635,7 @@ class constrained_mecp(mecp):
             "Constrained-MECP convergence: "
             f"average energy={0.5 * (self.accepted_energy_1 + self.accepted_energy_2):.10f} Ha; "
             f"gap={abs(self.accepted_energy_1 - self.accepted_energy_2):.5e} Ha; "
-            f"smooth gap term={np.sqrt((self.accepted_energy_1 - self.accepted_energy_2) ** 2 + self.gap_smoothing ** 2):.5e} Ha; "
+            f"smooth max correction={0.5 * np.sqrt((self.accepted_energy_1 - self.accepted_energy_2) ** 2 + self.gap_smoothing ** 2):.5e} Ha; "
             f"projected gradient max={gradient_max:.5e} Ha/Angstrom "
             f"(< {self.grad_tol:.5e}); "
             f"displacement max={displacement_max:.5e} Angstrom "
