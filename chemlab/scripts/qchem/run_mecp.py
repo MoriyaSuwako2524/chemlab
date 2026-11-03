@@ -14,6 +14,7 @@ from chemlab.config.config_loader import ConfigBase, QchemEnvConfig
 from chemlab.scripts.base import Script
 from chemlab.util.file_system import Hartree_to_kcal
 from chemlab.util.robust_mecp import robust_mecp
+from chemlab.util.robust_mecp_soc import robust_mecp_soc
 
 
 class RunMecpTrustConfig(ConfigBase):
@@ -96,10 +97,12 @@ class RunMecpTrust(Script):
         qchem_environment = QchemEnvConfig().env_script.strip()
         if not qchem_environment:
             raise ValueError("[run_mecp] No Q-Chem environment configured")
-        if cfg.jobtype != "mecp":
-            raise ValueError("run_mecp supports jobtype=mecp only")
+        if cfg.jobtype not in ("mecp", "mecp_soc"):
+            raise ValueError("run_mecp supports jobtype=mecp or mecp_soc")
 
-        optimizer = robust_mecp()
+        optimizer = (
+            robust_mecp_soc() if cfg.jobtype == "mecp_soc" else robust_mecp()
+        )
         gradient_type = cfg.gradient
         with open(cfg.path, errors="replace") as reference_handle:
             reference_text = reference_handle.read().upper()
@@ -109,7 +112,9 @@ class RunMecpTrust(Script):
             and ("SMD" in reference_text or "PCM" in reference_text)
         ):
             gradient_type = "smd"
-        optimizer.different_type = gradient_type
+        optimizer.different_type = (
+            "soc" if cfg.jobtype == "mecp_soc" else gradient_type
+        )
         optimizer.ref_path = os.path.dirname(cfg.path)
         optimizer.ref_filename = os.path.basename(cfg.file)
         optimizer.out_path = os.path.dirname(cfg.out)
@@ -143,7 +148,17 @@ class RunMecpTrust(Script):
 
                 processes = []
                 output_files = []
-                for state in (optimizer.state_1, optimizer.state_2):
+                states = (
+                    (optimizer.state_1,)
+                    if cfg.jobtype == "mecp_soc"
+                    else (optimizer.state_1, optimizer.state_2)
+                )
+                threads_per_job = (
+                    cfg.nthreads
+                    if cfg.jobtype == "mecp_soc"
+                    else cfg.nthreads // 2
+                )
+                for state in states:
                     input_file = os.path.join(
                         optimizer.out_path, state.job_name
                     )
@@ -151,7 +166,7 @@ class RunMecpTrust(Script):
                     output_files.append(output_file)
                     command = (
                         f"{qchem_environment}\n"
-                        f"qchem -nt {cfg.nthreads // 2} "
+                        f"qchem -nt {threads_per_job} "
                         f"{input_file} {output_file}\n"
                     )
                     processes.append(
