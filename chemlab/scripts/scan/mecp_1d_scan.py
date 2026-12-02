@@ -3,6 +3,9 @@ import os
 import numpy as np
 from subprocess import Popen
 from chemlab.util.mecp import constrained_mecp, mecp_soc
+from chemlab.util.constrained_soc import constrained_soc
+from chemlab.util.constrained_sacp import constrained_sacp
+from chemlab.util.constrained_sa_min import constrained_sa_min
 from chemlab.util.file_system import qchem_file
 import matplotlib.pyplot as plt
 
@@ -104,7 +107,9 @@ class MECP1DScan(QchemBaseScript):
         dist_list = []
         dist2_list = []
         soc_ene_list = []
+        diabatic_records = []
         convergence_list = []
+        stalled_list = []
         for i, dist in enumerate(dist_range):
             print(f"\n Step {i}: Restrain bond {atom1}-{atom2} to {dist:.3f} Å")
             if use_second_constraint:
@@ -127,6 +132,18 @@ class MECP1DScan(QchemBaseScript):
                 test_mecp = constrained_mecp()
                 test_mecp.different_type = cfg.gradient
                 scan_list = [test_mecp.state_1, test_mecp.state_2]
+            elif method == "soc_max":
+                # constrained minimization of the upper spin-adiabatic state
+                test_mecp = constrained_soc()
+                scan_list = [test_mecp.state_1]
+            elif method == "sacp":
+                # Appendix-D SACP search (min Delta_soc, seam E-) under exact constraints
+                test_mecp = constrained_sacp()
+                scan_list = [test_mecp.state_1]
+            elif method == "sa_min":
+                # constrained minimization of the lower spin-adiabatic state E-
+                test_mecp = constrained_sa_min()
+                scan_list = [test_mecp.state_1]
             else:
                 raise ValueError(f"Unsupported scan method: {method}")
 
@@ -139,7 +156,7 @@ class MECP1DScan(QchemBaseScript):
             test_mecp.stepsize = stepsize
             test_mecp.max_stepsize = stepsize
             test_mecp.converge_limit = converge_limit
-            if method == "mecp":
+            if method in ("mecp", "soc_max", "sacp", "sa_min"):
                 test_mecp.set_distance_constraint(atom1 - 1, atom2 - 1, dist)
                 if use_second_constraint:
                     test_mecp.add_distance_constraint(
@@ -160,7 +177,7 @@ class MECP1DScan(QchemBaseScript):
                     inpfile = os.path.join(test_mecp.out_path, state.job_name)
                     outfile = inpfile.replace(".inp", ".out")
                     out_files.append(outfile)
-                    cmd = f"""{QCHEM_ENV_SETUP}qchem -nt {ncore//2} {inpfile} {outfile}"""
+                    cmd = f"""{QCHEM_ENV_SETUP}qchem -nt {ncore if len(scan_list) == 1 else ncore//2} {inpfile} {outfile}"""
                     processes.append(Popen(cmd, shell=True, executable="/bin/bash"))
 
                 return_codes = [process.wait() for process in processes]
@@ -174,11 +191,17 @@ class MECP1DScan(QchemBaseScript):
                 test_mecp.read_output()
                 test_mecp.calc_new_gradient()
 
-                if method == "mecp":
+                if method in ("mecp", "soc_max", "sacp", "sa_min"):
+                    if method in ("soc_max", "sacp", "sa_min"):
+                        print("SA-UKS evaluation: " + test_mecp.summary())
                     accepted = test_mecp.process_current_evaluation()
                     if accepted and test_mecp.check_convergence():
                         converged = True
                         print(f"✅ Converged at scan step {i}")
+                        break
+                    if (not accepted and test_mecp.trust_radius is not None
+                            and test_mecp.trust_radius <= 2.0 * test_mecp.min_trust_radius):
+                        print(f"⚠️ Trust radius collapsed at scan step {i}; stopping at the best accepted point")
                         break
 
                     if accepted:
@@ -217,7 +240,7 @@ class MECP1DScan(QchemBaseScript):
                     f"{max_opt_steps} evaluations"
                 )
 
-            if method == "mecp":
+            if method in ("mecp", "soc_max", "sacp", "sa_min"):
                 test_mecp.restore_accepted_structure()
                 E1 = test_mecp.accepted_energy_1
                 E2 = test_mecp.accepted_energy_2
@@ -241,6 +264,17 @@ class MECP1DScan(QchemBaseScript):
                 soc = test_mecp.state_1.out.final_vsoc_ene
                 soc_ene_list.append(soc)
                 np.save(f"{scan_dir}/gap.npy", soc_ene_list)
+            if method in ("soc_max", "sacp", "sa_min"):
+                es, et, vsoc, cds = test_mecp.accepted_diabatic
+                diabatic_records.append((es, et, vsoc, cds))
+                arr = np.asarray(diabatic_records, dtype=float)
+                np.save(f"{scan_dir}/ES.npy", arr[:, 0])
+                np.save(f"{scan_dir}/ET.npy", arr[:, 1])
+                np.save(f"{scan_dir}/vsoc.npy", arr[:, 2])
+                np.save(f"{scan_dir}/gcds.npy", arr[:, 3])
+                if method == "sacp":
+                    stalled_list.append(bool(getattr(test_mecp, "stalled", False)))
+                    np.save(f"{scan_dir}/stalled.npy", np.asarray(stalled_list, dtype=bool))
             dist_list.append(dist)
             if use_second_constraint:
                 dist2_list.append(dist_range2[i])

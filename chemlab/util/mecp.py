@@ -285,7 +285,7 @@ class mecp(object):
         plt.close(fig3)
 
 
-class constrained_mecp(mecp):
+class constrained_upper_envelope(mecp):
     """Optimize a low-energy, small-gap point at a fixed bond distance.
 
     Q-Chem gradients are read in Hartree/Bohr, while molecular coordinates in
@@ -647,7 +647,180 @@ class constrained_mecp(mecp):
         return converged
 
 
-# Backward-compatible name for callers introduced during the pure-gap repair.
+
+
+class constrained_mecp(constrained_upper_envelope):
+    """Constrained minimum-energy crossing point (Harvey-type, exact constraints).
+
+    At fixed interatomic distance(s) R_k = R_k0, locate
+
+        min  Ebar = (E1 + E2)/2   subject to   E1 = E2,  R_k = R_k0 .
+
+    (The former implementation minimized the smooth upper envelope
+    max(E1, E2); when the upper state has its own constrained minimum away from
+    the seam, that minimum -- not a crossing point -- is returned.  The old
+    objective is kept as ``constrained_upper_envelope``.)
+
+    Step = seam-restoring normal step  -(E1 - E2) d / |d|^2  along
+    d = P_c (g1 - g2)  (P_c: projector onto the constraint tangent space) plus
+    a BFGS / trust-region step on the seam-tangent gradient
+    g_t = P_d P_c (g1 + g2)/2.  Acceptance uses the exact-penalty merit
+    Ebar + mu |E1 - E2|.  Convergence requires |E1 - E2| < gap_tol and
+    max|g_t| < grad_tol together with the displacement and constraint criteria.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.merit_penalty = 10.0
+        self.normal_fraction = 0.8
+        self.gap_tol = 1.0e-5              # Hartree
+        self.stall_window = 4
+        self.stall_tol = 1.0e-7
+        self.loose_grad_tol = 3.0e-3       # Ha/Angstrom, energy-stall acceptance
+        self.energy_stall_tol = 2.0e-5     # Ha
+        self.energy_stall_window = 3
+        self.stalled = False
+        self.convergence_mode = None
+        self.difference_gradient = None
+        self.accepted_difference_gradient = None
+        self.accepted_gap = None
+        self.accepted_merit_list = []
+        self.accepted_average_list = []
+        self._bfgs_scaled = False
+
+    def calc_new_gradient(self):
+        e1 = self.state_1.out.ene
+        e2 = self.state_2.out.ene
+        if e1 is None or e2 is None:
+            raise ValueError("Both state energies are required for constrained-MECP optimization")
+        if self.state_1.out.force is None or self.state_2.out.force is None:
+            raise ValueError("Both state gradients are required for constrained-MECP optimization")
+        g1 = np.asarray(self.state_1.out.force, dtype=float) * BOHR_PER_ANGSTROM
+        g2 = np.asarray(self.state_2.out.force, dtype=float) * BOHR_PER_ANGSTROM
+        structure = self.state_1.inp.molecule.return_xyz_list().astype(float)
+
+        self.energy_gap = float(e1 - e2)
+        self.average_energy = 0.5 * float(e1 + e2)
+        d = self.project_to_constraint_tangent(g1 - g2, structure)
+        dd = float(np.sum(d * d))
+        if dd < 1.0e-20:
+            raise ValueError("State gradients are indistinguishable within the constraint tangent space")
+        gbar = self.project_to_constraint_tangent(0.5 * (g1 + g2), structure)
+        self.difference_gradient = d
+        self.tangent_gradient = gbar - d * (float(np.sum(gbar * d)) / dd)
+        self.merit_value = self.average_energy + self.merit_penalty * abs(self.energy_gap)
+
+        self.optimization_gradient = self.tangent_gradient
+        self.objective_value = self.merit_value
+        self.energy_gradient = gbar
+        self.gap_gradient = d
+        self.gap_penalty = self.merit_penalty * abs(self.energy_gap)
+        self.parallel_gradient = self.tangent_gradient
+        self.orthogonal_gradient = d
+        return self.tangent_gradient
+
+    def process_current_evaluation(self):
+        accepted = super().process_current_evaluation()
+        if accepted:
+            self.accepted_difference_gradient = np.array(self.difference_gradient, copy=True)
+            self.accepted_gap = float(self.energy_gap)
+            self.accepted_merit_list.append(float(self.objective_value))
+            self.accepted_average_list.append(float(self.average_energy))
+        return accepted
+
+    def _project_seam_tangent(self, vector, d):
+        v = self.project_to_constraint_tangent(vector, self.accepted_structure)
+        v = v - d * (float(np.sum(v * d)) / float(np.sum(d * d)))
+        return self.project_to_constraint_tangent(v, self.accepted_structure)
+
+    def update_structure(self):
+        if self.accepted_structure is None or self.accepted_gradient is None:
+            raise RuntimeError("No accepted constrained-MECP evaluation is available")
+        if self.trust_radius is None:
+            self.trust_radius = float(self.max_stepsize)
+        d = self.accepted_difference_gradient
+        dd = float(np.sum(d * d))
+        normal_step = -self.accepted_gap * d / dd
+        normal_norm = float(np.linalg.norm(normal_step))
+        normal_limit = self.normal_fraction * self.trust_radius
+        if normal_norm > normal_limit:
+            normal_step *= normal_limit / normal_norm
+            normal_norm = normal_limit
+
+        gradient = self.accepted_gradient.ravel()
+        if self.inv_hess is None:
+            self._reset_inverse_hessian(len(gradient))
+        tangent_step = (-self.inv_hess @ gradient).reshape(self.accepted_structure.shape)
+        tangent_step = self._project_seam_tangent(tangent_step, d)
+        if float(np.sum(self.accepted_gradient * tangent_step)) >= 0.0:
+            tangent_step = self._project_seam_tangent(-self.accepted_gradient, d)
+        tangent_norm = float(np.linalg.norm(tangent_step))
+        tangent_limit = np.sqrt(max(self.trust_radius ** 2 - normal_norm ** 2, 0.0))
+        if tangent_norm > tangent_limit and tangent_norm > 0.0:
+            tangent_step *= tangent_limit / tangent_norm
+
+        step = normal_step + tangent_step
+        step_norm = float(np.linalg.norm(step))
+        if step_norm > self.trust_radius:
+            step *= self.trust_radius / step_norm
+        candidate = self.enforce_distance_constraint(self.accepted_structure + step)
+        self._set_structure(candidate)
+        return candidate - self.accepted_structure
+
+    def _update_inverse_hessian(self, step, gradient_change):
+        s = np.asarray(step, dtype=float).ravel()
+        y = np.asarray(gradient_change, dtype=float).ravel()
+        curv = float(np.dot(s, y))
+        if not self._bfgs_scaled and np.isfinite(curv) and curv > 1.0e-10:
+            self._reset_inverse_hessian(len(s), scale=curv / max(float(np.dot(y, y)), 1.0e-20))
+            self._bfgs_scaled = True
+        super()._update_inverse_hessian(step, gradient_change)
+
+    def check_convergence(self):
+        if self.accepted_structure is None or self.accepted_gradient is None:
+            return False
+        _, distances = self._constraint_gradients(self.accepted_structure)
+        targets = np.asarray([c[2] for c in self.distance_constraints])
+        constraint_error = float(np.max(np.abs(distances - targets)))
+        gradient_max = float(np.max(np.abs(self.accepted_gradient)))
+        displacement_max = (np.inf if self.last_accepted_step is None
+                            else float(np.max(np.linalg.norm(self.last_accepted_step, axis=1))))
+        tol_c = self.constraint_tolerance if self.constraint_tolerance is not None else self.disp_tol
+        gap = abs(self.accepted_gap)
+        converged = (gap < self.gap_tol and gradient_max < self.grad_tol
+                     and displacement_max < self.disp_tol and constraint_error < tol_c)
+        self.convergence_mode = "tight" if converged else None
+        eb = self.accepted_average_list
+        if (not converged and gap < self.gap_tol and constraint_error < tol_c
+                and gradient_max < self.loose_grad_tol and len(eb) > self.energy_stall_window
+                and (eb[-1 - self.energy_stall_window] - eb[-1]) < self.energy_stall_tol):
+            converged = True
+            self.convergence_mode = "energy"
+            print(f"Constrained-MECP: accepted by the energy-stall criterion (|g_t|max {gradient_max:.2e} Ha/A, "
+                  f"dEbar over last {self.energy_stall_window} accepted steps "
+                  f"{eb[-1 - self.energy_stall_window] - eb[-1]:.2e} Ha)")
+        self.stalled = False
+        m = self.accepted_merit_list
+        if (not converged and len(m) > self.stall_window
+                and (m[-1 - self.stall_window] - m[-1]) < self.stall_tol
+                and self.trust_radius <= 4.0 * self.min_trust_radius):
+            self.stalled = True
+        print(
+            "Constrained-MECP convergence: "
+            f"Ebar={self.accepted_average_list[-1]:.10f} Ha; "
+            f"E1={self.accepted_energy_1:.10f} Ha; E2={self.accepted_energy_2:.10f} Ha; "
+            f"gap={gap:.5e} Ha (< {self.gap_tol:.5e}); "
+            f"seam-tangent gradient max={gradient_max:.5e} Ha/Angstrom (< {self.grad_tol:.5e}); "
+            f"displacement max={displacement_max:.5e} Angstrom (< {self.disp_tol:.5e}); "
+            f"constraint error={constraint_error:.5e} Angstrom; merit={m[-1]:.10f} Ha; "
+            f"trust radius={self.trust_radius:.5e} Angstrom; converged={converged}; stalled={self.stalled}"
+        )
+        if self.stalled:
+            print("Constrained-MECP stalled: merit no longer decreases; stopping at the best merit point")
+        return converged or self.stalled
+
+
+# Backward-compatible alias.
 constrained_minimum_gap = constrained_mecp
 
 
